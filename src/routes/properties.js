@@ -1,0 +1,100 @@
+const express = require("express");
+const { authenticate } = require("../middleware/auth.middleware");
+const router = express.Router();
+const {router: shortlist, portalSite} = require("./shortlist");
+router.use("/saved", shortlist);
+const sites = ["housing.com", "99acres.com", "magicbricks.com", "nobroker.in"];
+
+async function search({ area, mode, bhk, budget }, key) {
+  const limit = budget >= 1e7 ? budget / 1e7 + " crore" :
+    budget >= 1e5 ? budget / 1e5 + " lakh" : budget?.toLocaleString("en-IN");
+  const query = (bhk ? String(bhk).replace("-", " or ") + " BHK " : "") + "flat for " + (mode === "buy" ? "sale" : "rent") +
+    " in " + area + " India" + (budget ? " under Rs " + limit : "") + " individual property listing price";
+  const response = await fetch("https://api.tavily.com/search", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+    body: JSON.stringify({ query, include_domains: sites, max_results: 20, search_depth: "basic" }),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw new Error("Tavily HTTP " + response.status);
+  return (await response.json()).results || [];
+}
+
+function listings(results, { area, bhk, mode, budget }, pages = []) {
+  const found = new Map();
+  const [low, high = low] = String(bhk || "1-9").split("-").map(Number);
+  const bedrooms = new RegExp("\\b[" + low + "-" + high + "][ -]*bhk\\b", "i");
+  const local = value => area.toLowerCase().split(/[ ,]+/).every(word => value.includes(word));
+  for (const item of results) {
+    let url;
+    try { url = new URL(item.url); } catch { continue; }
+    const site = sites.find(s => url.hostname === s || url.hostname.endsWith("." + s));
+    if (!site || url.protocol !== "https:" || url.username || url.password) continue;
+    const clean = s => String(s || "").normalize("NFKC").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    const title = clean(item.title);
+    const image = portalSite(item.image) === site ? item.image : "";
+    const base = {site, mode, area, url: url.href};
+    const text = (title + " " + clean(item.content)).toLowerCase();
+    if (!local(text) || (bhk && !bedrooms.test(text))) continue;
+    if (!(mode === "rent" ? /\brent(al)?\b/ : /\b(sale|buy|resale)\b/).test(text)) continue;
+    const key = url.origin + url.pathname;
+    // A portal page can contain several homes. Only quote an explicitly
+    // advertised price from a single description, never the page's price range.
+    if (mode === "buy") {
+      const blocks = String(item.content || "").split(/\n(?=##|[1-9] BHK)/i);
+      for (const block of blocks) {
+        const snippet = clean(block);
+        const offer = snippet.match(/\b(?:price|pricing|cost) of (?:₹|rs\.?)\s*([\d.]+)\s*(cr(?:ore)?|lakh|lac)\b/i);
+        if (!offer) continue;
+        const context = snippet.slice(0, offer.index).slice(-340);
+        if (!local(context.toLowerCase()) || !bedrooms.test(context) ||
+            !/\b(flat|apartment)\b/i.test(context) || !/\b(sale|purchase|buy)\b/i.test(context) ||
+            /\b(range|starting|onwards|rent)\b/i.test(context)) continue;
+        const count = context.match(/\b[1-9][ -]*bhk\b/gi) || [];
+        if (count.some(n => n[0] !== count[0][0])) continue;
+        const price = Math.round(Number(offer[1]) * (/^cr/i.test(offer[2]) ? 1e7 : 1e5));
+        if (!price || (budget && price > budget)) continue;
+        const label = count[0] + " apartment in " + area;
+        // Different pages can advertise homes at the same price.
+        // Keep one price attribution per source page.
+        const id = key;
+        if (!found.has(id)) found.set(id, {...base, price, title: label, excerpt: true,
+          detail: context.replace(/^#+\s*/, "").trim() + " " + offer[0]});
+        break;
+      }
+    }
+    if (found.has(key)) continue;
+    const prices = [...text.matchAll(/(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(crores?|cr|lakhs?|lacs?|k)?\b/gi)];
+    const match = prices[0];
+    const roomCounts = new Set(Array.from(text.matchAll(/\b([1-9])[ -]*bhk\b/gi), m => m[1]));
+    if (/\b(flats|properties|apartments|listings|projects|under|below|starting)\b/i.test(title) ||
+        roomCounts.size !== 1 || !bedrooms.test(title) ||
+        !match || /\b(emi|deposit|per sq|maintenance)\b/i.test(text) ||
+        prices.some(p => p[1] !== match[1] || p[2] !== match[2])) {
+      if (title && !pages.some(p => p.site === site)) pages.push({ site, title, url: url.href });
+      continue;
+    }
+    const unit = match[2]?.[0];
+    const price = Math.round(Number(match[1].replaceAll(",", "")) *
+      (unit === "c" ? 1e7 : unit === "l" ? 1e5 : unit === "k" ? 1000 : 1));
+    if (!Number.isSafeInteger(price) || (budget && price > budget) || price < (mode === "rent" ? 1000 : 100000)) continue;
+    if (!found.has(key)) found.set(key, { ...base, price, title: title.slice(0, 130), image, detail: clean(item.content).slice(0, 280) });
+  }
+  return [...found.values()].sort((a,b) => a.price - b.price).slice(0, 5);
+}
+
+router.post("/", authenticate, async (req, res) => {
+  const { area, mode, bhk, budget } = req.body;
+  if (typeof area !== "string" || !/^[a-z][a-z ,.-]{1,64}$/i.test(area) ||
+      !["buy","rent"].includes(mode) || (bhk != null && (!/^[1-9](-[1-9])?$/.test(String(bhk)) ||
+        String(bhk)[0] > (String(bhk)[2] || "9"))) ||
+      (budget != null && (!Number.isSafeInteger(budget) || budget <= 0))) return res.sendStatus(400);
+  const key = process.env.TAVILY_API_KEY;
+  if (!key) return res.status(503).json({ code: "SEARCH_NOT_CONFIGURED" });
+  try {
+    const pages = [];
+    const results = listings(await search(req.body, key), req.body, pages);
+    res.json({ results, pages });
+  } catch { res.sendStatus(502); }
+});
+module.exports = { router, listings, search };
